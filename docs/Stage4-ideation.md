@@ -80,7 +80,10 @@ It shall:
 
 - Grab the issue name from the state  
 - Look for the attached file  
-- If there is not an attached file then  
+- If there is not an attached file then 
+
+  @@Idea: Same stuff than DSR, look into the body
+
   - Set next values in the state: `STAGE=HUMAN_REVIEW, LAST_STAGE=COLLECT, STAGE_REASON=NO_CDR_ATTACHMENT`  
   - Move the issue folder to the “human-triage” folder  
   - Return  
@@ -118,12 +121,7 @@ It shall:
 - Grab the issue name from the state  
 - Look for the attached file  
 - If there is not an attached file then  
-  - Validate the body mentions some IDs
-    - The IDs should be in any of the the next formats ( Text between square brackets is optional, text between angle brackets is mandatory):
-      - `RCT<nnnnnnnn>`
-      - `RTN<nnnnnnnn>`
-      - `RCV<nnnnnnnn[-<nnnnnnnn>]`
-      - `SHP[-]<nnnnnnnn>[SHIP]<nn>`
+  - The agent shall evaluate body.md to find out if it mentions some IDs. The IDs are like `RCT131000000843627`, `RCV131000000843627`, `SHP131000000843627SHIP1`, etc. 
   - if there are no IDs in the body
     - Set next values in the state: `STAGE=HUMAN_REVIEW, LAST_STAGE=COLLECT, STAGE_REASON=NO_CDR_ATTACHMENT`  
     - Move the issue folder to the “human-triage” folder  
@@ -133,7 +131,7 @@ It shall:
     Set next values in the state: `REQ_ID_SEARCH=true` 
 - Else  
   - Open the attached file  
-  - Look for the column “ATTP Request ID” or "REQUEST_ID" 
+  - Look for the column `ATTP Request ID` or `REQUEST_ID` 
   - If the column doesn’t exist  
     - Set next values in the state: `STAGE=HUMAN_REVIEW, LAST_STAGE=COLLECT, STAGE_REASON=NO_ATTP_REQUEST_ID_COLUMN`  
     - Move the issue folder to the “human-triage” folder  
