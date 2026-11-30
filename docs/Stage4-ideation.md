@@ -27,16 +27,17 @@ User router nodes, \`.with\_structured\_output()\` langChain method, and Pydanti
 The workflow is composed by 3 agents:
 
 - Triage Agent (TA)  
-- CDR\_Recon\_Support\_Agent (CRSA)  
-- DSR\_Recon\_Support\_Agent (DRSA)
+- CDRRecon Support Agent (CRSA)  
+- DSR Recon Support Agent (DRSA)
+- Resolution Agent (RA)
 
 The inputs are ServiceNow issues. The workflow triages the issues (TA) and delegate its resolution to another 2 agents (CRSA, DRAS) or Punchout for a human to triage it.
 
 There are 3 working folders:
 
 - issues  
-- resolutions to hold the resolution of each issue  
-- human-triage to hold the issues that need a human to triage them
+- resolutions: It holds the resolution of each issue  
+- human-triage: Contains the issues that need a human to triage them
 
 The workflow is executed cyclically until the issues folder is empty.
 
@@ -47,138 +48,155 @@ Each issue is represented by folder as INC\<nnnn\>, where nnnn is a unique numbe
 
 The agents need tools for
 
-- Move the issues folder form location  
+- Move the issues folder from one location to another  
 - Read the [body.md](http://body.md)  
-- Read the INC\<nnnn\>.xlss file  
+- Read the INC\<nnnn\>.xlsx file  
 - Search in the database for the IDs listed in the body or attachments of the issues.  
   - CRSA search by instanceId in the CDR database  
-  - DRSA search by requestId or ATTP\_ID in the DSR database
+  - DRSA search by requestId or ATTP_ID in the DSR database
 
 ### Triage Agent (TA)
 
-It will 
+It shall: 
 
 - Take the next issue in the “issues” folder  
-- Add to the state ISSUE \= INC\<nnnn\>  
+- Add to the state `ISSUE = INC<nnnn>`  
 - Open the [body.md](http://body.md) and read its content  
 - If the text refers to CDR then it must  
-  - Add to the state APP=CDR, STAGE=COLLECT  
+  - Add to the state `APP=CDR, STAGE=COLLECT`  
 - Else If the text refers to DSR, then it must  
-  - Add to the state APP=DSR, STAGE=COLLECT  
+  - Add to the state `APP=DSR, STAGE=COLLECT, LAST_STAGE=TRIAGE`  
 - Else  
-  - STAGE=HUMAN\_REVIEW
+  - Add to the state `STAGE=HUMAN_REVIEW, LAST_STAGE=TRIAGE, STAGE_REASON=NON_CDR_DSR_RECON_ISSUE`
 
-Tools
+#### Tools
 
 - Read the content of a folder  
 - Open a md file and read its content
 
 ### CDR Recon Support Agent (CRSA)
 
-It will
+It shall:
 
 - Grab the issue name from the state  
 - Look for the attached file  
 - If there is not an attached file then  
-  - STAGE=HUMAN\_REVIEW  
+  - Set next values in the state: `STAGE=HUMAN_REVIEW, LAST_STAGE=COLLECT, STAGE_REASON=NO_CDR_ATTACHMENT`  
+  - Move the issue folder to the “human-triage” folder  
+  - Return  
 - Else  
   - Open the attached file  
   - Look for the column “Instance ID”  
   - If the column doesn’t exist  
-    - STAGE=HUMAN\_REVIEW  
+    - Set next values in the state: `STAGE=HUMAN_REVIEW, LAST_STAGE=COLLECT, STAGE_REASON=NO_INSTANCE_ID_COLUMN`  
+    - Move the issue folder to the “human-triage” folder  
+    - Return  
   - Else  
     - Retriever all the values from that column and add them to search.txt file  
-    - Execute the CDR Search tool (search.txt is the input file)  
-      - Read cdr\_not\_found.txt  
-      - Read cdr\_found.txt  
-    -                                                                                                   
+    - Execute the CDR Search tool (search.txt is the input file)
+      - if the tool fails 
+        - Set next values in the state: `STAGE=HUMAN_REVIEW, LAST_STAGE=COLLECT, STAGE_REASON=CDR_SEARCH_TOOL_FAILED`  
+        - Move the issue folder to the “human-triage” folder  
+      - else 
+        - Read `not_found.txt`, set state with `IDs_NOT_FOUND={The quantity of ids not found, accordingly to the file}`   
+        - Read `found.txt`, set state with `IDs_FOUND={The quantity of ids found, accordingly to the file}`  
+        - Set next values in the state: `STAGE=RESOLUTION, LAST_STAGE=COLLECT, STAGE_REASON=CDR_SEARCH_TOOL_WORKED`  
+    - Return
 
-## 
+#### Tools
 
-## 
+- Read the content of a folder  
+- Open and read the content of xlsx files
+- Move folders from one location to another
+- Search Ids in the cdr database 
+  - The tool will search the data in cdr_db.csv file, the file only contains one column with the valid IDs
 
-## 
+### DSR Recon Support Agent (DRSA)
 
-## 
+It shall:
 
-## Certification Requirements
+- Grab the issue name from the state  
+- Look for the attached file  
+- If there is not an attached file then  
+  - Validate the body mentions some IDs
+    - The IDs should be in any of the the next formats ( Text between square brackets is optional, text between angle brackets is mandatory):
+      - `RCT<nnnnnnnn>`
+      - `RTN<nnnnnnnn>`
+      - `RCV<nnnnnnnn[-<nnnnnnnn>]`
+      - `SHP[-]<nnnnnnnn>[SHIP]<nn>`
+  - if there are no IDs in the body
+    - Set next values in the state: `STAGE=HUMAN_REVIEW, LAST_STAGE=COLLECT, STAGE_REASON=NO_CDR_ATTACHMENT`  
+    - Move the issue folder to the “human-triage” folder  
+    - Return
+  - else  
+    - Extract the IDs from the body and add them to search.txt file
+    Set next values in the state: `REQ_ID_SEARCH=true` 
+- Else  
+  - Open the attached file  
+  - Look for the column “ATTP Request ID” or "REQUEST_ID" 
+  - If the column doesn’t exist  
+    - Set next values in the state: `STAGE=HUMAN_REVIEW, LAST_STAGE=COLLECT, STAGE_REASON=NO_ATTP_REQUEST_ID_COLUMN`  
+    - Move the issue folder to the “human-triage” folder  
+    - Return  
+  - Else  
+    - Retriever all the values from that column and add them to search.txt file  
+    - if the column present is "REQUEST_ID" set next values in the state: `REQ_ID_SEARCH=true` 
+    - else set next values in the state: `REQ_ID_SEARCH=false` 
 
-**What We Examine** Your ZIP file is examined for five required artifacts. Each artifact is evaluated against specific criteria from the Stage 4 certification framework.
+- Execute the DSR Search tool (search.txt is the input file, pass `REQ_ID_SEARCH` as a parameter)
+  - if the tool fails 
+    - Set next values in the state: `STAGE=HUMAN_REVIEW, LAST_STAGE=COLLECT, STAGE_REASON=DSR_SEARCH_TOOL_FAILED`  
+    - Move the issue folder to the “human-triage” folder  
+  - else 
+    - Read `not_found.txt`, set state with `IDs_NOT_FOUND={The quantity of ids not found, accordingly to the file}`   
+    - Read `found.txt`, set state with `IDs_FOUND={The quantity of ids found, accordingly to the file}`  
+    - Set next values in the state: `STAGE=RESOLUTION, LAST_STAGE=COLLECT, STAGE_REASON=DSR_SEARCH_TOOL_WORKED`  
+    - Return
 
-**Workflow Definition** A file describing the multi-step workflow connecting validated Stage 3 agents.
+#### Tools
 
-* Multiple Stage 3 agents wired into an end-to-end workflow  
-*   
-* Handoffs and branching logic documented  
-*   
-* Every agent passes its Stage 3 quality bar (95%+ on real work)  
-*   
-* No agents that still require regular manual correction  
-* 
+- Read the content of a folder  
+- Open and read the content of xlsx files
+- Move folders from one location to another
+- Search Ids in the dsr database 
+  - The tool will search the data in dsr_db.csv or dsr_req_id.db file, based in the value of `REQ_ID_SEARCH`. The files only contains one column with the valid IDs
 
-**Guardrails** Deterministic validation checks positioned between workflow steps.
+### Resolution Agent (RA)
 
-* **Adversarial review agents** that challenge prior step outputs  
-*   
-* **Hooks and sentinel files** for deterministic runtime checks  
-*   
-* Guardrails sit **between** steps, not inside them  
-*   
-* Must be automated — human review between steps is Stage 2, not Stage 4  
-* 
+It shall:
 
-**Punch-Out Evidence** Documentation of human evacuation points with active bypass testing.
+- Grab the bellow values from the state:
+  - `IDs_NOT_FOUND`
+  - `IDs_FOUND`
+  - `APP`
+  - `STAGE_REASON`
+  - `REQ_ID_SEARCH`
+- Based in the app the quantity of IDs_NOT_FOUND, and the value of `REQ_ID_SEARCH`, creates a resolution.md in the issue folder:
+  - if `IDs_NOT_FOUND` is greater than 5, the IDs_NOT_FOUND file will be copied to a file named as `<issue>_ids_not_found.csv`, to be attached to the resolution
 
-* Explicit human decision points where the workflow must stop for sign-off  
-*   
-* **Actively tested** — someone attempted to bypass and was blocked  
-*   
-* Clear separation of "fail workflow" (automated) vs "punch to human" (manual)  
-*   
-* Punch-out points that exist on paper but were never tested do NOT qualify  
-* 
+  - If `APP` is `CDR`
+    - if `IDs_NOT_FOUND` is greater than 5 
+      - use the cdr_less_than_6.md template to write a resolution text, including the list of IDs_NOT_FOUND in the text
+    - else 
+      - use the cdr_more_than_5.md template to write a resolution text, mentioning the complete list of values are in the attached file
+  else 
+    - if `REQ_ID_SEARCH` is true
+      - if `IDs_NOT_FOUND` is greater than 5 
+        - use the dsr_req_id_less_than_6.md template to write a resolution text, including the list of IDs_NOT_FOUND in the text
+      - else 
+        - use the dsr_req_id_more_than_5.md template to write a resolution text, mentioning the complete list of values are in the attached file
+    - else 
+      - if `IDs_NOT_FOUND` is greater than 5 
+        - use the dsr_less_than_6.md template to write a resolution text, including the list of IDs_NOT_FOUND in the text
+      - else 
+        - use the dsr_more_than_5.md template to write a resolution text, mentioning the complete list of values are in the attached file
+  
+  Set next values in the state: `STAGE=SOLVED, LAST_STAGE=RESOLUTION, STAGE_REASON=SOLVED`  
+  Move the issue folder to the “resolutions” folder 
 
-**End-to-End Success Rate** A report showing the end-to-end success rate across the full workflow.
 
-* The **end-to-end number** — not just per-step accuracy  
-*   
-* Measured across the full workflow, start to finish  
-*   
-* Trend showing stability or improvement over time  
-*   
-* If you don't know your end-to-end number, you haven't reached Stage 4  
-* 
+#### Tools
 
-**Audit Trail** An artifact demonstrating any failure can be traced to its origin step.
+- read resolution templated files (markdown files) from the resolutions_templates path
 
-* Structured logs identifying which step produced which output  
-*   
-* Trace a specific failure to its **exact origin step**  
-*   
-* **Per-step model and token/cost data** — which model, input tokens, output tokens, and cost per step  
-*   
-* Coverage of all workflow steps, not just some  
-* 
-
-A README file (optional) can be included to guide the examination of file structure and workflow configuration.
-
-### What does Stage 4 look like?
-
-Stage 3 taught us the importance of evaluations of our prompts, that we had to start with the end in mind, and be able to measurably assess the quality of outputs from those prompts.  The critical question for Stage 3 was *“When you change a prompt, how do you know you made it better?”*
-
-In Stage 4, we now look to link together multiple Stage 3 prompts into a cohesive workflow definition.  Each of those Stage 3 prompts remain evaluated in their own right, but our Stage 4 workflow now must address how to we handle handoffs between them?  What branching if any is expected in this flow?  This workflow is itself a Stage 3 prompt, and needs to be evaluated individually.
-
-But we also need to address Guardrails, you should be looking to how Adversarial review agents, Hooks & Sentinel files, and other guardrails that work to correct generative AI's natural inclination to slide into chaos.  These guardrails must also be automated, they happen at the points between Stage 3 prompts where previously there would have been in a Human-In-The-Loop.
-
-Your workflow should have proven (aka evaluated) ways to punch out of the sequence of prompts to engage a human.  This should be kept separate from failure scenarios of the prompt, a prompt can fail, but punching out to a human is instead raising up for human interaction a decision which should not be left to an AI alone.
-
-In Stage 3 we measured success of a single prompt, seeking something that was successful 95% of the time.  Now we raise our monitoring game, we measure success of the whole workflow, showing a clear pattern of successful resolution.  This might be logs from your IDE, logs from a custom harness, or logs from the workflow itself but we need monitoring.
-
-Finally, we need the audit trail, in that logging or elsewhere we need to be able to answer the question *“In a workflow of prompts, which produced which output, how many input tokens and output tokens were involved, what is the real cost of that step?”* – This is the fundamental question, the traceability that true workflows have always required be their generative AI, or large distributed systems.
-
- 
-
-#### How much time is involved?
-
-In watching the certifications for Stage 3 come through the system, I've seen some people submit small easy single steps and that is entirely appropriate.  But as you can see from the above, this Stage requires you to have made that a regular practice, and then to have begun to wire these together.  We expect most people will be a few months into practicing Stage 3 practices regularly before they achieve Stage 4\.  Devlin's statistical analysis of teams that have been doing this work previously shows that a single Stage 3 workflow might take as much as 18 hours to reach true maturity, getting it consistent and be done with the early rounds of change.  Stage 4 requires multiple of those prompts, and so tends towards 172 hours of effort to get settled in and correct. 
 
