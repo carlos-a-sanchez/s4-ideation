@@ -1,0 +1,349 @@
+workflow:
+  name: recon-issue-resolution
+  description: >
+    Processes ServiceNow reconciliation issues (CDR and DSR) one at a time until the issues folder is empty.
+    Each issue ends in exactly one terminal node: SOLVED, HT (punch-out to a human) or FAILED.
+  engine: LangGraph
+  entry: NEXT
+  sources:
+    narrative: Stage4-ideation.md
+    diagram: workflow-diagram.md
+    guardrails: guardrails.md
+
+folders:
+  issues: Issues waiting to be processed. Each issue is a folder INC<nnnn> with body.md and an optional attachment (xlsx or compatible).
+  resolutions: Issues in SOLVED.
+  human-triage: Issues in HT. Only a human can put an issue back in issues.
+  failed: Issues in FAILED.
+
+config:
+  models:
+    default: MODEL_DEFAULT
+    TA: MODEL_TA
+    CRSA: MODEL_CRSA
+    DRSA: MODEL_DRSA
+    RA: MODEL_RA
+    AR: MODEL_ADVERSARIAL_REVIEWER
+  retries:
+    global: MAX_RETRIES
+    per_guardrail:
+      GR_TA_CDR: MAX_RETRIES_GR_TA_CDR
+      GR_TA_DSR: MAX_RETRIES_GR_TA_DSR
+      GR_CRSA_RA: MAX_RETRIES_GR_CRSA_RA
+      GR_DRSA_RA: MAX_RETRIES_GR_DRSA_RA
+      GR_RA_OUTPUT: MAX_RETRIES_GR_RA_OUTPUT
+      AR: MAX_RETRIES_GR_ADVERSARIAL
+    rule: >
+      The counter is kept per issue and per guardrail. An empty per-guardrail variable means unset, so the global
+      value is used. GR_HT has no retries.
+  bypass_flags:
+    BYPASS_TA_TO_CDR: false
+    BYPASS_TA_TO_DSR: false
+    rule: Both true at the same time is invalid and stops the workflow at startup. Test only.
+  cost_table: llm-cost.json
+
+state:
+  fields:
+    ISSUE:
+      type: string
+      pattern: 'INC\d+'
+      written_by: [TA]
+    APP:
+      type: enum
+      values: [CDR, DSR]
+      nullable: true
+      written_by: [TA]
+    STAGE:
+      type: enum
+      values: [COLLECT, RESOLUTION, HUMAN_REVIEW, FAILED, SOLVED]
+      written_by: [TA, CRSA, DRSA, RA, HT, FAILED, SOLVED]
+    LAST_STAGE:
+      type: enum
+      values: [TRIAGE, COLLECT, RESOLUTION]
+      written_by: [TA, CRSA, DRSA, RA]
+    STAGE_REASON:
+      type: enum
+      values:
+        - NON_CDR_DSR_RECON_ISSUE
+        - AMBIGUOUS_CDR_DSR
+        - NO_CDR_IDS
+        - NO_INSTANCE_ID_COLUMN
+        - NO_DSR_IDS
+        - NO_ATTP_REQUEST_ID_COLUMN
+        - CDR_SEARCH_TOOL_FAILED
+        - DSR_SEARCH_TOOL_FAILED
+        - CDR_SEARCH_TOOL_WORKED
+        - DSR_SEARCH_TOOL_WORKED
+        - SOLVED
+        - GUARDRAIL_RETRIES_EXHAUSTED
+        - HT_GUARDRAIL_FAILED
+      written_by: [TA, CRSA, DRSA, RA, FAILED]
+      note: The last two values are proposed here, the other documents do not name a reason for them yet.
+    TA_EVIDENCE:
+      type: list[string]
+      description: Quotes copied from body.md that support TA's decision.
+      written_by: [TA]
+    REQ_ID_SEARCH:
+      type: bool
+      default: false
+      description: Only relevant when APP is DSR. Ignored when APP is CDR.
+      written_by: [DRSA]
+    SEARCH_COUNT:
+      type: int
+      description: Number of IDs in search.txt, always unique values.
+      written_by: [CRSA, DRSA]
+    IDs_FOUND:
+      type: int
+      written_by: [CRSA, DRSA]
+    IDs_NOT_FOUND:
+      type: int
+      written_by: [CRSA, DRSA]
+    FOUND_PATH:
+      type: string
+      description: Path of found.txt inside the issue folder.
+      written_by: [CRSA, DRSA]
+    NOT_FOUND_PATH:
+      type: string
+      description: Path of not_found.txt inside the issue folder.
+      written_by: [CRSA, DRSA]
+    RUN_ID:
+      type: string
+      description: Identifies one execution of the workflow. Used by the audit log, handoff.md and failure.md.
+      written_by: [NEXT]
+    ATTEMPTS:
+      type: map[guardrail, int]
+      description: Retry counter per guardrail for the current issue.
+      written_by: [guardrails]
+    FEEDBACK:
+      type: string
+      description: Reason or findings passed back to RA when RA output or the adversarial review fails.
+      written_by: [GR_RA_OUTPUT, AR]
+    BYPASS_FLAG:
+      type: string
+      nullable: true
+      description: Name of the bypass flag used by this run, if any. Logged in the audit log.
+      written_by: [NEXT]
+
+artifacts:
+  per_issue_files:
+    search.txt: {written_by: [CRSA, DRSA], content: unique IDs, one per line, first occurrence order}
+    found.txt: {written_by: [search tools]}
+    not_found.txt: {written_by: [search tools], note: must exist even when empty}
+    resolution.md: {written_by: [RA]}
+    resolution.sentinel.json:
+      written_by: [RA]
+      producer: write_resolution tool
+      fields: [template_used, expected_template, not_found_ids_in_text, attachment_copied, attachment_mentioned]
+    <issue>_ids_not_found.csv: {written_by: [RA], when: IDs_NOT_FOUND greater than 5}
+    handoff.md: {written_by: [HT], content: reason, originating step, run id, decision needed}
+    failure.md: {written_by: [FAILED], content: reason, originating step, last guardrail verdict, run id}
+
+nodes:
+  NEXT:
+    type: code
+    does:
+      - Stops with END when the issues folder is empty
+      - Creates RUN_ID for the issue
+      - Applies the bypass flags if one is true (sets ISSUE and APP and routes straight to CRSA or DRSA, skipping TA and its guardrail)
+
+  TA:
+    type: llm_agent
+    prompt: agents/ta/prompt.md
+    model: MODEL_TA
+    tools: [list_folder, read_md]
+    takes: next issue in the issues folder
+    output_schema:
+      app: [CDR, DSR, BOTH, NONE]
+      evidence: list[string]
+    state_mapping:
+      - when: app is CDR
+        set: {APP: CDR, STAGE: COLLECT, LAST_STAGE: TRIAGE}
+      - when: app is DSR
+        set: {APP: DSR, STAGE: COLLECT, LAST_STAGE: TRIAGE}
+      - when: app is BOTH
+        set: {STAGE: HUMAN_REVIEW, LAST_STAGE: TRIAGE, STAGE_REASON: AMBIGUOUS_CDR_DSR}
+      - when: app is NONE
+        set: {STAGE: HUMAN_REVIEW, LAST_STAGE: TRIAGE, STAGE_REASON: NON_CDR_DSR_RECON_ISSUE}
+    also_sets: {ISSUE: the issue taken, TA_EVIDENCE: evidence}
+
+  CRSA:
+    type: llm_agent
+    prompt: agents/crsa/prompt.md
+    model: MODEL_CRSA
+    tools: [list_folder, read_md, read_xlsx, write_search_file, search_cdr]
+    tool_rules:
+      - Tools that read IDs from files return unique values only
+      - IDs taken from the body are reduced to unique values before search.txt is written
+      - search_cdr searches the CDR IDs (32-character hexadecimal strings) and writes found.txt and not_found.txt
+    output_schema:
+      outcome: [SEARCH_DONE, NO_CDR_IDS, NO_INSTANCE_ID_COLUMN, SEARCH_TOOL_FAILED]
+      search_count: int
+    state_mapping:
+      - when: outcome is SEARCH_DONE
+        set: {STAGE: RESOLUTION, LAST_STAGE: COLLECT, STAGE_REASON: CDR_SEARCH_TOOL_WORKED}
+        also_sets: [SEARCH_COUNT, IDs_FOUND, IDs_NOT_FOUND, FOUND_PATH, NOT_FOUND_PATH]
+      - when: outcome is NO_CDR_IDS
+        set: {STAGE: HUMAN_REVIEW, LAST_STAGE: COLLECT, STAGE_REASON: NO_CDR_IDS}
+      - when: outcome is NO_INSTANCE_ID_COLUMN
+        set: {STAGE: HUMAN_REVIEW, LAST_STAGE: COLLECT, STAGE_REASON: NO_INSTANCE_ID_COLUMN}
+      - when: outcome is SEARCH_TOOL_FAILED
+        set: {STAGE: FAILED, LAST_STAGE: COLLECT, STAGE_REASON: CDR_SEARCH_TOOL_FAILED}
+
+  DRSA:
+    type: llm_agent
+    prompt: agents/drsa/prompt.md
+    model: MODEL_DRSA
+    tools: [list_folder, read_md, read_xlsx, write_search_file, search_dsr]
+    tool_rules:
+      - Tools that read IDs from files return unique values only
+      - IDs taken from the body are reduced to unique values before search.txt is written
+      - IDs found in the body are always Request IDs (ATTP Request IDs only appear in the attachment)
+      - search_dsr uses dsr_req_id.csv when REQ_ID_SEARCH is true and dsr_attp_ids.csv when it is false, and writes found.txt and not_found.txt
+    output_schema:
+      outcome: [SEARCH_DONE, NO_DSR_IDS, NO_ATTP_REQUEST_ID_COLUMN, SEARCH_TOOL_FAILED]
+      req_id_search: bool
+      search_count: int
+    state_mapping:
+      - when: outcome is SEARCH_DONE
+        set: {STAGE: RESOLUTION, LAST_STAGE: COLLECT, STAGE_REASON: DSR_SEARCH_TOOL_WORKED}
+        also_sets: [REQ_ID_SEARCH, SEARCH_COUNT, IDs_FOUND, IDs_NOT_FOUND, FOUND_PATH, NOT_FOUND_PATH]
+      - when: outcome is NO_DSR_IDS
+        set: {STAGE: HUMAN_REVIEW, LAST_STAGE: COLLECT, STAGE_REASON: NO_DSR_IDS}
+      - when: outcome is NO_ATTP_REQUEST_ID_COLUMN
+        set: {STAGE: HUMAN_REVIEW, LAST_STAGE: COLLECT, STAGE_REASON: NO_ATTP_REQUEST_ID_COLUMN}
+      - when: outcome is SEARCH_TOOL_FAILED
+        set: {STAGE: FAILED, LAST_STAGE: COLLECT, STAGE_REASON: DSR_SEARCH_TOOL_FAILED}
+    request_id_rule: REQUEST_ID column or body IDs give REQ_ID_SEARCH true, the ATTP Request ID column gives false
+
+  RA:
+    type: llm_agent
+    prompt: agents/ra/prompt.md
+    model: MODEL_RA
+    inputs: [APP, REQ_ID_SEARCH, IDs_FOUND, IDs_NOT_FOUND, NOT_FOUND_PATH, FEEDBACK]
+    tools: [read_template, read_text, copy_file, write_resolution]
+    output_schema:
+      template_used: string
+    template_selection:
+      thresholds: {zero: 0, inline_max: 5}
+      table:
+        CDR: {zero: cdr_is_0.md, one_to_five: cdr_less_than_6.md, more_than_five: cdr_more_than_5.md}
+        DSR_REQ_ID_SEARCH_TRUE: {zero: dsr_req_id_is_0.md, one_to_five: dsr_req_id_less_than_6.md, more_than_five: dsr_req_id_more_than_5.md}
+        DSR_REQ_ID_SEARCH_FALSE: {zero: dsr_is_0.md, one_to_five: dsr_less_than_6.md, more_than_five: dsr_more_than_5.md}
+    behavior:
+      - 0 not found - no list and no attachment
+      - 1 to 5 not found - the IDs are listed in the text, read from NOT_FOUND_PATH
+      - More than 5 not found - the IDs are not listed, NOT_FOUND_PATH is copied to <issue>_ids_not_found.csv and the text points to it
+    state_mapping:
+      set: {STAGE: SOLVED, LAST_STAGE: RESOLUTION, STAGE_REASON: SOLVED}
+      note: STAGE=SOLVED only takes effect when both RA checks (GR_RA_OUTPUT and AR) pass.
+
+  GR_TA_CDR: {type: guardrail, ref: guardrails.md section 1, applies_to_branch: CDR}
+  GR_TA_DSR: {type: guardrail, ref: guardrails.md section 1, applies_to_branch: DSR}
+  GR_HT: {type: guardrail, ref: guardrails.md section 2, retries: none, shared_by: [TA, CRSA, DRSA]}
+  GR_CRSA_RA: {type: guardrail, ref: guardrails.md section 3}
+  GR_DRSA_RA: {type: guardrail, ref: guardrails.md section 4}
+  GR_RA_OUTPUT: {type: guardrail, ref: guardrails.md section 5, graded_from: resolution.sentinel.json}
+  AR:
+    type: guardrail
+    ref: guardrails.md section 6
+    prompt: agents/guardrails/adversarial_reviewer/prompt.md
+    model: MODEL_ADVERSARIAL_REVIEWER
+    output_schema:
+      scores: {accuracy: int, consistency: int, clarity: int, tone: int}
+      findings: list[{criterion, quote}]
+    code_gate:
+      - Every quote appears verbatim in resolution.md (whitespace differences tolerated), otherwise the review is rejected and counts as a failed attempt
+      - Every score is at or above the limit of its criterion
+    score_limits_start: {accuracy: 5, consistency: 5, clarity: 4, tone: 4}
+    note: Limits are provisional until calibrated with the reviewer eval set.
+
+  HT:
+    type: terminal
+    reached_from: GR_HT pass
+    does:
+      - Moves the issue folder to human-triage
+      - Writes handoff.md
+      - Sets STAGE to HUMAN_REVIEW
+      - Goes back to NEXT
+    reasons: [NON_CDR_DSR_RECON_ISSUE, AMBIGUOUS_CDR_DSR, NO_CDR_IDS, NO_INSTANCE_ID_COLUMN, NO_DSR_IDS, NO_ATTP_REQUEST_ID_COLUMN]
+    human_interaction: The issue is not supported by the process. The human handles it outside the workflow, or fixes the input and puts it back in issues.
+
+  FAILED:
+    type: terminal
+    reached_from: [tool failure, GR_HT fail, any guardrail with retries exhausted]
+    does:
+      - Moves the issue folder to failed
+      - Writes failure.md
+      - Sets STAGE to FAILED
+      - Goes back to NEXT
+
+  SOLVED:
+    type: terminal
+    reached_from: AR pass
+    does:
+      - Moves the issue folder to resolutions
+      - Sets STAGE to SOLVED
+      - Goes back to NEXT
+
+edges:
+  - {from: NEXT, to: END, when: issues folder is empty}
+  - {from: NEXT, to: TA, when: issues folder is not empty and no bypass flag}
+  - {from: NEXT, to: CRSA, when: BYPASS_TA_TO_CDR is true}
+  - {from: NEXT, to: DRSA, when: BYPASS_TA_TO_DSR is true}
+
+  - {from: TA, to: GR_TA_CDR, when: APP is CDR and STAGE is COLLECT}
+  - {from: TA, to: GR_TA_DSR, when: APP is DSR and STAGE is COLLECT}
+  - {from: TA, to: GR_HT, when: STAGE is HUMAN_REVIEW}
+
+  - {from: GR_TA_CDR, to: CRSA, when: pass}
+  - {from: GR_TA_DSR, to: DRSA, when: pass}
+  - {from: GR_TA_CDR, to: TA, when: fail and retries left}
+  - {from: GR_TA_DSR, to: TA, when: fail and retries left}
+
+  - {from: CRSA, to: GR_CRSA_RA, when: STAGE is RESOLUTION}
+  - {from: CRSA, to: GR_HT, when: STAGE is HUMAN_REVIEW}
+  - {from: CRSA, to: FAILED, when: STAGE is FAILED}
+  - {from: GR_CRSA_RA, to: RA, when: pass}
+  - {from: GR_CRSA_RA, to: CRSA, when: fail and retries left}
+
+  - {from: DRSA, to: GR_DRSA_RA, when: STAGE is RESOLUTION}
+  - {from: DRSA, to: GR_HT, when: STAGE is HUMAN_REVIEW}
+  - {from: DRSA, to: FAILED, when: STAGE is FAILED}
+  - {from: GR_DRSA_RA, to: RA, when: pass}
+  - {from: GR_DRSA_RA, to: DRSA, when: fail and retries left}
+
+  - {from: GR_HT, to: HT, when: pass}
+  - {from: GR_HT, to: FAILED, when: fail, reason: HT_GUARDRAIL_FAILED}
+
+  - {from: RA, to: GR_RA_OUTPUT}
+  - {from: GR_RA_OUTPUT, to: AR, when: pass}
+  - {from: GR_RA_OUTPUT, to: RA, when: fail and retries left, passes: FEEDBACK}
+  - {from: AR, to: SOLVED, when: pass}
+  - {from: AR, to: RA, when: fail and retries left, passes: FEEDBACK}
+
+  - {from: GR_TA_CDR, to: FAILED, when: fail and retries exhausted, reason: GUARDRAIL_RETRIES_EXHAUSTED}
+  - {from: GR_TA_DSR, to: FAILED, when: fail and retries exhausted, reason: GUARDRAIL_RETRIES_EXHAUSTED}
+  - {from: GR_CRSA_RA, to: FAILED, when: fail and retries exhausted, reason: GUARDRAIL_RETRIES_EXHAUSTED}
+  - {from: GR_DRSA_RA, to: FAILED, when: fail and retries exhausted, reason: GUARDRAIL_RETRIES_EXHAUSTED}
+  - {from: GR_RA_OUTPUT, to: FAILED, when: fail and retries exhausted, reason: GUARDRAIL_RETRIES_EXHAUSTED}
+  - {from: AR, to: FAILED, when: fail and retries exhausted, reason: GUARDRAIL_RETRIES_EXHAUSTED}
+
+  - {from: HT, to: NEXT}
+  - {from: FAILED, to: NEXT}
+  - {from: SOLVED, to: NEXT}
+
+rules:
+  - Every transition between two nodes goes through a guardrail. The only exceptions are tool failures (agent to FAILED) and the terminal nodes going back to NEXT
+  - Agents never move folders. Only HT, FAILED and SOLVED move issue folders
+  - A guardrail returns pass or fail with a reason, and the verdict is logged
+  - HT is a punch-out (a human decision). FAILED is an automated failure. They are never mixed
+  - An issue that reached HT is never routed to another node by the workflow
+
+audit_log:
+  format: JSONL
+  folder: logs
+  one_entry_per: node execution and guardrail verdict
+  fields: [run_id, issue, step, attempt, verdict, reason, stage, stage_reason, terminal, model, input_tokens, output_tokens, cost, latency, bypass_flag]
+  notes:
+    - Non-LLM nodes log zero tokens and zero cost
+    - Cost is computed from the tokens of the call and the price of the model in llm-cost.json

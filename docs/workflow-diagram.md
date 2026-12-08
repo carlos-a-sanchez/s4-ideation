@@ -9,7 +9,7 @@ flowchart TD
     DRSA["DSR Recon Support Agent (DRSA)"]
     RA["Resolution Agent (RA)"]
 
-    HT(["Human Triage (HT)<br/>punch-out: move folder, handoff file, PUNCHED_OUT sentinel"])
+    HT(["Human Triage (HT)<br/>punch-out: move folder, handoff file"])
     FAILED(["FAILED<br/>automated workflow failure"])
     SOLVED(["SOLVED<br/>folder moved to resolutions"])
 
@@ -42,9 +42,11 @@ flowchart TD
     GR_HT -- "Fail" --> FAILED
 
     %% Resolution
-    RA --> GR_RA{"GR: RA output"}
-    GR_RA -- "Pass" --> SOLVED
+    RA -- "resolution.md + sentinel" --> GR_RA{"GR: RA output<br/>(graded from sentinel)"}
+    GR_RA -- "Pass" --> AR{"Adversarial review<br/>of resolution.md"}
     GR_RA -- "Fail, retries left" --> RA
+    AR -- "Pass" --> SOLVED
+    AR -- "Fail, retries left" --> RA
 
     %% Retries exhausted
     GR_TA_CDR -- "Fail, retries exhausted" --> FAILED
@@ -52,6 +54,7 @@ flowchart TD
     GR_CRSA_RES -- "Fail, retries exhausted" --> FAILED
     GR_DRSA_RES -- "Fail, retries exhausted" --> FAILED
     GR_RA -- "Fail, retries exhausted" --> FAILED
+    AR -- "Fail, retries exhausted" --> FAILED
 
     %% Loop to the next issue
     SOLVED --> NEXT
@@ -65,5 +68,5 @@ flowchart TD
     class HT punch;
     class FAILED fail;
     class SOLVED ok;
-    class GR_TA_CDR,GR_TA_DSR,GR_HT,GR_CRSA_RES,GR_DRSA_RES,GR_RA gr;
+    class GR_TA_CDR,GR_TA_DSR,GR_HT,GR_CRSA_RES,GR_DRSA_RES,GR_RA,AR gr;
 ```
